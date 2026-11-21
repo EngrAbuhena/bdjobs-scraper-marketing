@@ -1,0 +1,5 @@
+python-jobspy
+pandas
+openpyxl
+requests
+tzdata
