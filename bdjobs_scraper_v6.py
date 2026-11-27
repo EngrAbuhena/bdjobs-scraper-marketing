@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""BDJobs scraper v6 with a persistent Excel application tracker.
+
+Requirements (Python 3.10+):
+    python -m pip install -U python-jobspy pandas openpyxl requests
+
+Run:
+    python bdjobs_scraper_v6.py
+
+The permanent workbook is bdjobs_job_tracker.xlsx. Edit statuses, follow-up
+dates, and notes on its Tracker sheet; these fields are preserved next run.
+The first run can import v5 workbooks named bdjobs_jobs_*.xlsx from this script's
+folder, so those postings are marked Needs Review instead of appearing as new.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+
+try:
+    from jobspy import scrape_jobs
+except ImportError as exc:
+    raise SystemExit(
+        "JobSpy is not installed. Activate your virtual environment, then run:\n"
+        "  python -m pip install -U python-jobspy pandas openpyxl requests"
+    ) from exc
+
+try:
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+except ImportError as exc:
+    raise SystemExit(
+        "openpyxl is not installed. Activate your virtual environment, then run:\n"
+        "  python -m pip install openpyxl"
+    ) from exc
+
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("bdjobs-v6")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DETAILS_API = "https://gateway.bdjobs.com/jobapply/api/JobSubsystem/Job-Details"
+BANGLADESH_TZ = ZoneInfo("Asia/Dhaka")
+JOB_ID_RE = re.compile(r"/h/details/(\d+)", re.IGNORECASE)
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+ONLY_FEMALE_RE = re.compile(r"\bonly\s+females?\b|\bfemales?\s+only\b", re.IGNORECASE)
+JUNK_MAIL_DOMAINS = {"bdjobs.com", "example.com", "gmail.com.bd"}
+
+JOB_COLUMNS = [
+    "Job Position",
+    "Company Name",
+    "Salary",
+    "Location",
+    "Email",
+    "Job Type",
+    "Posted Date",
+    "Application Deadline",
+    "Job URL",
+]
+TRACKER_COLUMNS = [
+    "Status",
+    "Follow-up Date",
+    "Applied Date",
+    "Notes",
+    *JOB_COLUMNS,
+    "First Seen",
+    "Last Seen",
+    "Job Key",
+]
+STATUS_OPTIONS = ["New", "Needs Review", "To Apply", "Applied", "Review Later", "Not a Fit", "Previously Seen"]
+
+
+def _column(frame: pd.DataFrame, name: str, default: Any = "") -> pd.Series:
+    if name in frame.columns:
+        return frame[name].fillna(default)
+    return pd.Series(default, index=frame.index, dtype="object")
+
+
+def _positive_number(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        amount = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        match = re.search(r"\d[\d,]*(?:\.\d+)?", str(value))
+        if not match:
+            return None
+        try:
+            amount = float(match.group(0).replace(",", ""))
+        except ValueError:
+            return None
+    return amount if amount > 0 else None
+
+
+def _parse_deadline(value: Any) -> date | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "null", "n/a", "na", "--", "-"}:
+        return None
+    parsed = pd.to_datetime(text, errors="coerce")
+    if pd.isna(parsed):
+        return None
+    parsed_date = parsed.date()
+    return parsed_date if parsed_date.year >= 2000 else None
+
+
+def extract_emails(text: Any) -> str:
+    if text is None:
+        return ""
+    try:
+        if pd.isna(text):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    emails = EMAIL_RE.findall(str(text))
+    emails = [email for email in emails if email.rsplit("@", 1)[-1].lower() not in JUNK_MAIL_DOMAINS]
+    return "; ".join(dict.fromkeys(emails))
+
+
+def fetch_bdjobs_details(job_url: Any, session: requests.Session) -> dict[str, Any]:
+    if job_url is None:
+        return {}
+    try:
+        if pd.isna(job_url):
+            return {}
+    except (TypeError, ValueError):
+        pass
+    match = JOB_ID_RE.search(urlparse(str(job_url)).path)
+    if not match:
+        return {}
+    job_id = match.group(1)
+    try:
+        response = session.get(
+            DETAILS_API,
+            params={"jobId": job_id, "ln": 1, "IsCorporate": "false"},
+            timeout=15,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        records = payload.get("data") or []
+        return records[0] if records else {}
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
+        log.warning("Could not fetch BDJobs details for %s: %s", job_id, exc)
+        return {}
+
+
+def _detail_text(details: dict[str, Any]) -> str:
+    return " ".join(str(value) for value in details.values() if value not in (None, ""))
+
+
+def _salary_values(raw_row: pd.Series, details: dict[str, Any]) -> tuple[float | None, float | None]:
+    minimum = _positive_number(raw_row.get("min_amount"))
+    maximum = _positive_number(raw_row.get("max_amount"))
+    if minimum is None:
+        minimum = _positive_number(details.get("JobSalaryMinSalary"))
+    if maximum is None:
+        maximum = _positive_number(details.get("JobSalaryMaxSalary"))
+    return minimum, maximum
+
+
+def _salary_label(raw_row: pd.Series, details: dict[str, Any]) -> str:
+    minimum, maximum = _salary_values(raw_row, details)
+    currency = raw_row.get("currency")
+    currency = str(currency).strip() if currency is not None and not pd.isna(currency) else "BDT"
+    interval = raw_row.get("interval")
+    interval = str(interval).strip() if interval is not None and not pd.isna(interval) else ""
+
+    if minimum is not None and maximum is not None:
+        label = f"{currency} {minimum:,.0f} - {maximum:,.0f}"
+    elif minimum is not None:
+        label = f"{currency} from {minimum:,.0f}"
+    elif maximum is not None:
+        label = f"{currency} up to {maximum:,.0f}"
+    else:
+        label = str(details.get("JobSalaryRangeText") or details.get("JobSalaryRange") or "").strip()
+        return label or "Not disclosed"
+    return f"{label} / {interval}" if interval else label
+
+
+def _salary_passes(raw_row: pd.Series, details: dict[str, Any]) -> bool:
+    minimum, maximum = _salary_values(raw_row, details)
+    if minimum is not None:
+        return minimum > MIN_SALARY_BDT
+    if maximum is not None:
+        return maximum > MIN_SALARY_BDT
+    label = str(details.get("JobSalaryRangeText") or details.get("JobSalaryRange") or "")
+    return KEEP_NEGOTIABLE_SALARY and "negotiable" in label.casefold()
+
+
+def _title_is_relevant(title: str) -> bool:
+    normalized = title.casefold()
+    if EXCLUDED_TITLE_PHRASE.strip() and EXCLUDED_TITLE_PHRASE.casefold() in normalized:
+        return False
+    return any(term.strip().casefold() in normalized for term in ROLE_KEYWORDS if term.strip())
+
+
+def _job_key(row: dict[str, Any] | pd.Series) -> str:
+    """Use the stable BDJobs listing ID, falling back to URL or title/company/location."""
+    def clean(value: Any) -> str:
+        if value is None:
+            return ""
+        try:
+            if pd.isna(value):
+                return ""
+        except (TypeError, ValueError):
+            pass
+        return str(value).strip()
+
+    url = clean(row.get("Job URL", ""))
+    if url:
+        match = JOB_ID_RE.search(urlparse(url).path)
+        if match:
+            return f"bdjobs:{match.group(1)}"
+        parsed = urlparse(url)
+        canonical = f"{parsed.netloc.lower()}{parsed.path.rstrip('/').lower()}"
+        if canonical:
+            return canonical
+    fallback = "|".join(
+        clean(row.get(field, "")).casefold()
+        for field in ("Job Position", "Company Name", "Location")
+    )
+    return fallback or "unknown-job"
+
+
+def _safe_filename_part(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_") or "all"
+
+
+def collect_current_jobs(known_job_keys: set[str] | None = None) -> pd.DataFrame:
+    """Search configured terms; skip detail lookups for jobs already in the tracker."""
+    collected: list[pd.DataFrame] = []
+    for term in SEARCH_TERMS:
+        log.info("Searching %r | location=%s | job type=%s", term, LOCATION or "all Bangladesh", JOB_TYPE or "any")
+        try:
+            raw = scrape_jobs(
+                site_name="bdjobs",
+                search_term=term,
+                location=LOCATION,
+                job_type=JOB_TYPE or None,
+                results_wanted=RESULTS_PER_SEARCH,
+                hours_old=HOURS_OLD,
+                fetch_description=False,
+                verbose=1,
+            )
+        except Exception as exc:
+            log.warning("Search %r failed: %s", term, exc)
+            continue
+        if raw is not None and not raw.empty:
+            collected.append(raw)
+            log.info("Received %d result(s) for %r", len(raw), term)
+
+    if not collected:
+        return pd.DataFrame(columns=JOB_COLUMNS)
+
+    raw = pd.concat(collected, ignore_index=True, sort=False)
+    out = pd.DataFrame(index=raw.index)
+    out["Job Position"] = _column(raw, "title").astype(str).str.strip()
+    out["Company Name"] = _column(raw, "company").astype(str).str.strip()
+    city = _column(raw, "city").astype(str).str.strip()
+    state = _column(raw, "state").astype(str).str.strip()
+    combined_location = (city + ", " + state).str.strip(", ").str.strip()
+    board_location = _column(raw, "location").astype(str).str.strip()
+    out["Location"] = combined_location.where(combined_location.ne(""), board_location)
+    out["Email"] = ""
+    out["Job Type"] = _column(raw, "job_type").astype(str)
+    out["Posted Date"] = _column(raw, "date_posted").astype(str)
+    out["Application Deadline"] = ""
+    out["Job URL"] = _column(raw, "job_url").astype(str)
+    out["Salary"] = ""
+    out["_raw_min"] = _column(raw, "min_amount", pd.NA)
+    out["_raw_max"] = _column(raw, "max_amount", pd.NA)
+    out["_raw_currency"] = _column(raw, "currency", "BDT")
+    out["_raw_interval"] = _column(raw, "interval")
+
+    out["_key"] = out.apply(_job_key, axis=1)
+    out = out.drop_duplicates(subset="_key", keep="first").reset_index(drop=True)
+    before = len(out)
+    out = out.loc[out["Job Position"].map(_title_is_relevant)].reset_index(drop=True)
+    log.info("Title filter removed %d result(s).", before - len(out))
+    if out.empty:
+        return pd.DataFrame(columns=JOB_COLUMNS)
+
+    known_job_keys = known_job_keys or set()
+    already_tracked_mask = out["_key"].isin(known_job_keys)
+    already_tracked = out.loc[already_tracked_mask, JOB_COLUMNS].copy()
+    new_candidates = out.loc[~already_tracked_mask].copy().reset_index(drop=True)
+    log.info(
+        "Already tracked: %d | new candidates needing detail checks: %d",
+        len(already_tracked),
+        len(new_candidates),
+    )
+    if new_candidates.empty:
+        return already_tracked.reset_index(drop=True)
+    out = new_candidates
+
+    details_list: list[dict[str, Any]] = []
+    log.info("Fetching details for %d new title-matching result(s).", len(out))
+    with requests.Session() as session:
+        session.headers.update(
+            {
+                "User-Agent": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Referer": "https://bdjobs.com/",
+            }
+        )
+        for index, job_url in enumerate(out["Job URL"].tolist(), start=1):
+            details_list.append(fetch_bdjobs_details(job_url, session))
+            if DETAIL_REQUEST_DELAY_SECONDS and index < len(out):
+                time.sleep(DETAIL_REQUEST_DELAY_SECONDS)
+
+    deadlines: list[str] = []
+    emails: list[str] = []
+    salaries: list[str] = []
+    gender_ok: list[bool] = []
+    salary_ok: list[bool] = []
+    for (_, row), details in zip(out.iterrows(), details_list):
+        deadline = _parse_deadline(details.get("DeadlineDB")) or _parse_deadline(details.get("Deadline"))
+        deadlines.append(deadline.isoformat() if deadline else "")
+        text = _detail_text(details)
+        emails.append(extract_emails(text))
+        salaries.append(_salary_label(row, details))
+        gender_ok.append(not bool(ONLY_FEMALE_RE.search(text)))
+        salary_ok.append(_salary_passes(row, details))
+
+    out["Application Deadline"] = deadlines
+    out["Email"] = emails
+    out["Salary"] = salaries
+    out["_gender_ok"] = gender_ok
+    out["_salary_ok"] = salary_ok
+    before = len(out)
+    out = out.loc[out["_gender_ok"]].copy()
+    log.info("Only-female filter removed %d result(s).", before - len(out))
+    before = len(out)
+    out = out.loc[out["_salary_ok"]].copy()
+    log.info("Salary filter removed %d result(s).", before - len(out))
+
+    today = datetime.now(BANGLADESH_TZ).date()
+    cutoff = today + timedelta(days=MIN_DAYS_REMAINING)
+    parsed_deadline = pd.to_datetime(out["Application Deadline"], errors="coerce").dt.date
+    known = parsed_deadline.notna()
+    deadline_ok = (known & (parsed_deadline >= cutoff)) | (~known & INCLUDE_UNKNOWN_DEADLINES)
+    before = len(out)
+    out = out.loc[deadline_ok].copy()
+    log.info("Deadline cutoff %s removed %d result(s).", cutoff.isoformat(), before - len(out))
+
+    if out.empty:
+        new_valid = pd.DataFrame(columns=JOB_COLUMNS)
+    else:
+        new_valid = out[JOB_COLUMNS].reset_index(drop=True)
+    return pd.concat([already_tracked, new_valid], ignore_index=True, sort=False)[JOB_COLUMNS]
+
+
+def _blank(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value)) or str(value).strip() == ""
+    except (TypeError, ValueError):
+        return str(value).strip() == ""
+
+
+def _normalize_tracker(frame: pd.DataFrame, default_status: str) -> pd.DataFrame:
+    frame = frame.copy()
+    for column in TRACKER_COLUMNS:
+        if column not in frame.columns:
+            frame[column] = ""
+    for column in ("Follow-up Date", "Applied Date", "Notes", "First Seen", "Last Seen"):
+        frame[column] = frame[column].where(frame[column].notna(), "")
+    for index, row in frame.iterrows():
+        if _blank(row.get("Job Key")):
+            frame.at[index, "Job Key"] = _job_key(row)
+        if _blank(row.get("Status")):
+            frame.at[index, "Status"] = default_status
+    frame["Status"] = frame["Status"].fillna(default_status).astype(str).str.strip()
+    frame["Status"] = frame["Status"].replace("", default_status)
+    return frame[TRACKER_COLUMNS]
+
+
+def load_tracker(tracker_path: Path) -> pd.DataFrame:
+    """Load the persistent tracker or import previous dated v5 spreadsheets."""
+    if tracker_path.exists():
+        log.info("Loading existing tracker: %s", tracker_path.name)
+        try:
+            saved = pd.read_excel(tracker_path, sheet_name="Tracker")
+        except ValueError:
+            saved = pd.read_excel(tracker_path, sheet_name=0)
+        return _normalize_tracker(saved, default_status="New")
+
+    seed_paths: list[Path] = []
+    for configured in LEGACY_EXCEL_FILES:
+        path = Path(configured)
+        if not path.is_absolute():
+            path = SCRIPT_DIR / path
+        if path.exists() and path not in seed_paths:
+            seed_paths.append(path)
+    if not seed_paths:
+        seed_paths = sorted(SCRIPT_DIR.glob("bdjobs_jobs_*.xlsx"))
+
+    imported: list[pd.DataFrame] = []
+    for path in seed_paths:
+        if path.name == tracker_path.name:
+            continue
+        try:
+            old = pd.read_excel(path, sheet_name=0)
+            if "Job Position" not in old.columns or "Job URL" not in old.columns:
+                log.warning("Skipping %s: it doesn't look like a BDJobs export.", path.name)
+                continue
+            old = _normalize_tracker(old, default_status="Needs Review")
+            # Make the seed import visible as history, not as newly scraped jobs.
+            old["Status"] = old["Status"].replace("New", "Needs Review")
+            today = datetime.now(BANGLADESH_TZ).date().isoformat()
+            old["First Seen"] = old["First Seen"].replace("", today)
+            old["Last Seen"] = old["Last Seen"].replace("", today)
+            imported.append(old)
+            log.info("Imported %d previously seen listing(s) from %s", len(old), path.name)
+        except Exception as exc:
+            log.warning("Could not import %s: %s", path.name, exc)
+
+    if not imported:
+        log.info("No old tracker/export found; starting a fresh tracker.")
+        return pd.DataFrame(columns=TRACKER_COLUMNS)
+
+    combined = pd.concat(imported, ignore_index=True, sort=False)
+    combined = _normalize_tracker(combined, default_status="Needs Review")
+    combined = combined.drop_duplicates(subset="Job Key", keep="first").reset_index(drop=True)
+    return combined
+
+
+def merge_into_tracker(
+    tracker: pd.DataFrame,
+    new_scrape: pd.DataFrame,
+    today: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Upsert today's jobs without overwriting user-managed tracking fields."""
+    tracker = _normalize_tracker(tracker, default_status="New")
+    records: dict[str, dict[str, Any]] = {}
+    for _, row in tracker.iterrows():
+        record = row.to_dict()
+        key = str(record.get("Job Key") or _job_key(record))
+        record["Job Key"] = key
+        records.setdefault(key, record)
+
+    new_records: list[dict[str, Any]] = []
+    for _, row in new_scrape.iterrows():
+        scrape_record = row.to_dict()
+        key = _job_key(scrape_record)
+        if key in records:
+            record = records[key]
+            # Refresh listing data only when this run has a non-empty value.
+            for column in JOB_COLUMNS:
+                value = scrape_record.get(column, "")
+                if not _blank(value):
+                    record[column] = value
+            record["Last Seen"] = today
+        else:
+            record = {column: "" for column in TRACKER_COLUMNS}
+            record.update(scrape_record)
+            record.update(
+                {
+                    "Status": "New",
+                    "Follow-up Date": "",
+                    "Applied Date": "",
+                    "Notes": "",
+                    "First Seen": today,
+                    "Last Seen": today,
+                    "Job Key": key,
+                }
+            )
+            records[key] = record
+            new_records.append(record.copy())
+
+    all_rows = pd.DataFrame(records.values())
+    all_rows = _normalize_tracker(all_rows, default_status="New")
+    # Keep one row per stable key even if an old workbook contained duplicates.
+    all_rows = all_rows.drop_duplicates(subset="Job Key", keep="first").reset_index(drop=True)
+    new_today = pd.DataFrame(new_records, columns=TRACKER_COLUMNS)
+    return all_rows, new_today
+
+
+def _date_series(values: pd.Series) -> pd.Series:
+    return pd.to_datetime(values, errors="coerce")
+
+
+def _sorted_by_deadline(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame.copy()
+    temporary = frame.copy()
+    temporary["_sort_deadline"] = pd.to_datetime(temporary["Application Deadline"], errors="coerce")
+    temporary = temporary.sort_values("_sort_deadline", na_position="last", kind="stable")
+    return temporary.drop(columns="_sort_deadline").reset_index(drop=True)
+
+
+def build_work_sheets(tracker: pd.DataFrame, new_today: pd.DataFrame, today: date) -> dict[str, pd.DataFrame]:
+    tracker = _sorted_by_deadline(tracker)
+    new_today = _sorted_by_deadline(new_today)
+    status = tracker["Status"].fillna("").astype(str).str.strip().str.casefold()
+    follow_up_dates = _date_series(tracker["Follow-up Date"])
+    due_review = status.eq("review later") & (
+        follow_up_dates.isna() | (follow_up_dates <= pd.Timestamp(today))
+    )
+    action_mask = status.isin({"new", "needs review", "to apply"}) | due_review
+    action_queue = tracker.loc[action_mask].copy()
+    due_followups = tracker.loc[due_review].copy()
+    return {
+        "Tracker": tracker,
+        "New Today": new_today,
+        "Action Queue": _sorted_by_deadline(action_queue),
+        "Due Follow-ups": _sorted_by_deadline(due_followups),
+    }
+
+
+def _format_worksheet(worksheet, hide_job_key: bool = False) -> None:
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    if worksheet.max_row >= 2:
+        header_map = {cell.value: cell.column for cell in worksheet[1]}
+        if "Status" in header_map:
+            status_col = get_column_letter(header_map["Status"])
+            validation = DataValidation(
+                type="list",
+                formula1='"New,Needs Review,To Apply,Applied,Review Later,Not a Fit,Previously Seen"',
+                allow_blank=True,
+            )
+            worksheet.add_data_validation(validation)
+            validation.add(f"{status_col}2:{status_col}{worksheet.max_row}")
+        for date_column in ("Follow-up Date", "Applied Date", "First Seen", "Last Seen", "Posted Date", "Application Deadline"):
+            if date_column in header_map:
+                column_letter = get_column_letter(header_map[date_column])
+                for cells in worksheet.iter_rows(min_row=2, min_col=header_map[date_column], max_col=header_map[date_column]):
+                    for cell in cells:
+                        if cell.value:
+                            cell.number_format = "yyyy-mm-dd"
+        for cell in worksheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="34495E")
+    for column_cells in worksheet.columns:
+        column_letter = get_column_letter(column_cells[0].column)
+        values = [len(str(cell.value)) for cell in list(column_cells)[:200] if cell.value is not None]
+        width = min(max(max(values, default=10) + 2, 12), 42)
+        worksheet.column_dimensions[column_letter].width = width
+    if hide_job_key and "Job Key" in [cell.value for cell in worksheet[1]]:
+        key_column = [cell.value for cell in worksheet[1]].index("Job Key") + 1
+        worksheet.column_dimensions[get_column_letter(key_column)].hidden = True
+
+
+def write_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
+    """Write sheets via a temporary file so an interrupted save won't corrupt the tracker."""
+    temp_path = path.with_name(path.stem + ".tmp" + path.suffix)
+    with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
+        for sheet_name, frame in sheets.items():
+            frame.to_excel(writer, index=False, sheet_name=sheet_name)
+            _format_worksheet(writer.sheets[sheet_name], hide_job_key=(sheet_name == "Tracker"))
+    temp_path.replace(path)
+
+
+def run_tracker() -> tuple[int, Path, Path]:
+    if not SEARCH_TERMS or not ROLE_KEYWORDS:
+        raise ValueError("Add at least one search term and role keyword in the CONFIG block.")
+    if RESULTS_PER_SEARCH < 1 or MIN_SALARY_BDT < 0 or MIN_DAYS_REMAINING < 0:
+        raise ValueError("Check RESULTS_PER_SEARCH, MIN_SALARY_BDT, and MIN_DAYS_REMAINING settings.")
+
+    tracker_path = SCRIPT_DIR / TRACKER_FILENAME
+    tracker = load_tracker(tracker_path)
+    known_job_keys = {
+        str(value).strip()
+        for value in tracker.get("Job Key", pd.Series(dtype="object")).tolist()
+        if not _blank(value)
+    }
+    current_jobs = collect_current_jobs(known_job_keys)
+    today = datetime.now(BANGLADESH_TZ).date()
+    tracker, new_today = merge_into_tracker(tracker, current_jobs, today.isoformat())
+    sheets = build_work_sheets(tracker, new_today, today)
+
+    write_workbook(tracker_path, sheets)
+    daily_filename = f"bdjobs_new_jobs_{today.strftime('%d_%B_%Y')}.xlsx"
+    daily_path = SCRIPT_DIR / daily_filename
+    write_workbook(daily_path, {"New Today": sheets["New Today"]})
+
+    log.info("Tracker updated: %s", tracker_path)
+    if new_today.empty:
+        log.info("No previously unseen matching jobs today.")
+    else:
+        log.info("Added %d new job(s). Daily new-jobs file: %s", len(new_today), daily_path)
+    log.info("Action queue: %d | Due follow-ups: %d", len(sheets["Action Queue"]), len(sheets["Due Follow-ups"]))
+    return len(new_today), tracker_path, daily_path
+
+
+# ============================ EDIT SEARCH SETTINGS HERE ============================
+LOCATION = "Dhaka"  # A BDJobs-supported district/division; "" searches all Bangladesh
+JOB_TYPE = "fulltime"  # fulltime / parttime / internship / contract; "" means any type
+SEARCH_TERMS = ["marketing", "sales", "business development", "B2B sales", "corporate sales"]
+ROLE_KEYWORDS = ["marketing", "sales", "business development", "B2B sales", "corporate sales"]
+EXCLUDED_TITLE_PHRASE = "Digital Marketing"
+RESULTS_PER_SEARCH = 100
+HOURS_OLD = None
+MIN_DAYS_REMAINING = 1
+INCLUDE_UNKNOWN_DEADLINES = True
+MIN_SALARY_BDT = 16000  # Known minimum salary must be strictly above this amount.
+KEEP_NEGOTIABLE_SALARY = True  # Include listings explicitly marked Negotiable.
+DETAIL_REQUEST_DELAY_SECONDS = 0.15
+
+TRACKER_FILENAME = "bdjobs_job_tracker.xlsx"
+# Optional: add old v5 Excel filenames here. If empty, v6 auto-imports
+# bdjobs_jobs_*.xlsx files found beside this script on its first run.
+LEGACY_EXCEL_FILES: list[str] = []
+# ==================================================================================
+
+
+if __name__ == "__main__":
+    try:
+        count, tracker_file, new_file = run_tracker()
+        print(f"\nTracker workbook: {tracker_file}")
+        print(f"Today's new-jobs workbook: {new_file}")
+        print(f"New matching jobs: {count}")
+        print("Edit Status, Follow-up Date, Applied Date, and Notes in the Tracker sheet.")
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except Exception as exc:
+        log.exception("Run failed: %s", exc)
+        raise
