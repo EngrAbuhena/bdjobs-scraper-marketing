@@ -1,6 +1,6 @@
 # BDJobs Marketing & Sales Scraper
 
-A Python script that searches BDJobs for marketing, sales, and business-development jobs and keeps a local Excel application tracker. The current script is **v10**.
+A Python script that searches BDJobs for marketing, sales, and business-development jobs and keeps a local Excel application tracker. The current script is **v11.0.0**.
 
 ## Features
 
@@ -11,8 +11,9 @@ A Python script that searches BDJobs for marketing, sales, and business-developm
 - Keep an Excel tracker with live status-based row colors, clickable links, deadline/follow-up highlights, and a formula-based Summary.
 - Remove past-deadline jobs on a run, except those marked **Applied**. Rows with today's deadline or an unknown deadline remain.
 - On the next run, remove **Not a Fit** rows and suppress the individual listing ID/URL for one calendar month. Other listings—even with the same title and company—are not suppressed by this rule. After one month, the original listing may return if it still matches the filters.
+- A colored terminal interface shows a startup banner, section headers, a numbered location menu, status-colored log messages, detail-fetch progress, and a final summary box with a wrapped tip line. Colors are disabled automatically for non-interactive runs, `TERM=dumb`, or when `NO_COLOR` is set.
 
-> **Back up an existing tracker before your first v10 run.** Title and company exclusions also remove matching existing tracker rows, including Applied rows. Not a Fit rows and expired non-Applied rows are removed on the next run. These removals discard their notes and dates.
+> **Back up an existing tracker before your first v11.0.0 run.** Title and company exclusions also remove matching existing tracker rows, including Applied rows. Not a Fit rows and expired non-Applied rows are removed on the next run. These removals discard their notes and dates.
 
 ## Requirements
 
@@ -50,10 +51,23 @@ python -m pip install -r requirements.txt
 Run the script from a terminal:
 
 ```bash
-python bdjobs_scraper_v10.py
+python bdjobs_scraper_v11_0_0.py
 ```
 
 Choose a location by number, e.g. `1`, choose multiple with `1,2`, or select **ALL**. Press Enter to use Dhaka. You can also type a location; names are validated when the installed JobSpy version exposes its BDJobs location list. Edit the `LOCATION_MENU` and `DEFAULT_LOCATIONS` settings near the end of the script to change the choices and non-interactive default.
+
+### Terminal design
+
+The script now displays a styled terminal interface when run interactively:
+
+- A boxed banner with the version and title.
+- Magenta section headers (`▶ ...`) with dim dividers.
+- Numbered location menu with cyan option numbers and a green prompt.
+- Colored log levels — INFO (cyan), WARNING (yellow), ERROR (red).
+- Detail-fetch progress messages (`Checked details X/Y`).
+- A green summary box at the end with a wrapped tip line that fits inside the border.
+
+Colors are automatically disabled when output is not a terminal (e.g. redirected to a file), when `TERM=dumb`, or when `NO_COLOR` is set. A standalone `show_terminal_design.py` demo is included to preview the interface without needing the scraper dependencies.
 
 ## Your Excel workflow
 
@@ -83,7 +97,7 @@ The blocklist stays in `bdjobs_job_tracker.xlsx`; moving the script without this
 
 ## Configuration
 
-Edit the settings block at the bottom of `bdjobs_scraper_v10.py` to change search terms, locations, job type, salary threshold, result count, and deadline handling. The additional title/company exclusions are in `_excluded_listing`. Defaults preserve the requested search and salary settings.
+Edit the settings block at the bottom of `bdjobs_scraper_v11_0_0.py` to change search terms, locations, job type, salary threshold, result count, and deadline handling. The additional title/company exclusions are in `_excluded_listing`. Defaults preserve the requested search and salary settings.
 
 The script uses JobSpy and a BDJobs details endpoint. Site changes, rate limits, missing fields, or network failures can affect results. Review listings and confirm their details before applying; use the service responsibly and follow its applicable terms.
 
