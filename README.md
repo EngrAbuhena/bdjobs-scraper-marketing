@@ -1,6 +1,6 @@
 # BDJobs Marketing & Sales Scraper
 
-A Python script that searches BDJobs for marketing, sales, and business-development jobs and keeps a local Excel application tracker. The current script is **v11.0.0**.
+A Python script that searches BDJobs for marketing, sales, and business-development jobs and keeps a local Excel application tracker. The current modular release is **v12.0.0**, built from the uploaded v11.0.0. The original v10 and uploaded v11.0.0 scripts are included unchanged as references.
 
 ## Features
 
@@ -11,9 +11,8 @@ A Python script that searches BDJobs for marketing, sales, and business-developm
 - Keep an Excel tracker with live status-based row colors, clickable links, deadline/follow-up highlights, and a formula-based Summary.
 - Remove past-deadline jobs on a run, except those marked **Applied**. Rows with today's deadline or an unknown deadline remain.
 - On the next run, remove **Not a Fit** rows and suppress the individual listing ID/URL for one calendar month. Other listings—even with the same title and company—are not suppressed by this rule. After one month, the original listing may return if it still matches the filters.
-- A colored terminal interface shows a startup banner, section headers, a numbered location menu, status-colored log messages, detail-fetch progress, and a final summary box with a wrapped tip line. Colors are disabled automatically for non-interactive runs, `TERM=dumb`, or when `NO_COLOR` is set.
 
-> **Back up an existing tracker before your first v11.0.0 run.** Title and company exclusions also remove matching existing tracker rows, including Applied rows. Not a Fit rows and expired non-Applied rows are removed on the next run. These removals discard their notes and dates.
+> **Back up an existing tracker before your first v12.0.0 run.** Title and company exclusions also remove matching existing tracker rows, including Applied rows. Not a Fit rows and expired non-Applied rows are removed on the next run. These removals discard their notes and dates.
 
 ## Requirements
 
@@ -51,29 +50,16 @@ python -m pip install -r requirements.txt
 Run the script from a terminal:
 
 ```bash
-python bdjobs_scraper_v11_0_0.py
+python bdjobs_scraper_v12_0_0.py
 ```
 
-Choose a location by number, e.g. `1`, choose multiple with `1,2`, or select **ALL**. Press Enter to use Dhaka. You can also type a location; names are validated when the installed JobSpy version exposes its BDJobs location list. Edit the `LOCATION_MENU` and `DEFAULT_LOCATIONS` settings near the end of the script to change the choices and non-interactive default.
-
-### Terminal design
-
-The script now displays a styled terminal interface when run interactively:
-
-- A boxed banner with the version and title.
-- Magenta section headers (`▶ ...`) with dim dividers.
-- Numbered location menu with cyan option numbers and a green prompt.
-- Colored log levels — INFO (cyan), WARNING (yellow), ERROR (red).
-- Detail-fetch progress messages (`Checked details X/Y`).
-- A green summary box at the end with a wrapped tip line that fits inside the border.
-
-Colors are automatically disabled when output is not a terminal (e.g. redirected to a file), when `TERM=dumb`, or when `NO_COLOR` is set. A standalone `show_terminal_design.py` demo is included to preview the interface without needing the scraper dependencies.
+Choose a location by number, e.g. `1`, choose multiple with `1,2`, or select **ALL**. Press Enter to use Dhaka. You can also type a location; names are validated when the installed JobSpy version exposes its BDJobs location list. Edit `bdjobs_scraper/config.py` to change the defaults, or provide locations using the CLI.
 
 ## Your Excel workflow
 
-The script writes these files **beside the script**, regardless of the current working directory:
+The modular script writes these files in the **project root**, regardless of the current working directory:
 
-- `bdjobs_job_tracker.xlsx` — persistent master workbook. If upgrading, put your existing tracker beside the script before running it.
+- `bdjobs_job_tracker.xlsx` — persistent master workbook. If upgrading, put your existing tracker in the project root before running it.
 - `bdjobs_new_jobs_<DD_Month_YYYY>.xlsx` — a snapshot of new jobs from that run. A later run on the same date replaces that day's snapshot.
 
 Open the master workbook and edit **only its Tracker sheet** for persistent updates. Set Status with the dropdown, enter Applied Date, Follow-up Date, and Notes, then save and close the workbook before running the script again. Applied Date cells use the `DD-MM-YYYY` display format; Excel's date-entry interpretation depends on your regional settings.
@@ -95,21 +81,67 @@ When the script next runs, it removes a Not a Fit row and stores only its listin
 
 The blocklist stays in `bdjobs_job_tracker.xlsx`; moving the script without this workbook loses the history. Older script versions may not preserve the hidden sheet. **Do not publish your tracker:** it may contain application notes and personal data. `.gitignore` excludes Excel workbooks, but it cannot untrack files that were already committed.
 
-## Configuration
+## Command line and configuration
 
-Edit the settings block at the bottom of `bdjobs_scraper_v11_0_0.py` to change search terms, locations, job type, salary threshold, result count, and deadline handling. The additional title/company exclusions are in `_excluded_listing`. Defaults preserve the requested search and salary settings.
+```bash
+# Use the numbered menu
+python bdjobs_scraper_v12_0_0.py
+
+# Non-interactive; multiple locations; strict salary threshold > BDT 20,000
+python bdjobs_scraper_v12_0_0.py --locations Dhaka,Rangpur --min-salary 20000
+
+# Nationwide dry run: contacts BDJobs but does not write or modify workbooks
+python bdjobs_scraper_v12_0_0.py --locations ALL --dry-run
+
+# More logs; optional JSON formatting for this application's log entries
+python bdjobs_scraper_v12_0_0.py --locations Dhaka --debug --json-logs
+
+python bdjobs_scraper_v12_0_0.py --help
+```
+
+The default configuration is the frozen `Config` dataclass in `bdjobs_scraper/config.py`. Search terms, locations, salary, result count, and deadline settings can be changed there; `--locations` and `--min-salary` override settings for one run. Title/company exclusions are in `bdjobs_scraper/core.py`. The v10 and uploaded v11.0.0 files are standalone references and use their original configuration; run the v12 entry point above to use v12.0.0. The v12 entry point is a small launcher and **requires the adjacent `bdjobs_scraper/` folder**; keep the project files together. You can also use `python -m bdjobs_scraper`.
+
+The original v11.0.0 terminal banner, colored log levels, numbered menu, details progress, and run summary are retained. Color is disabled in non-interactive output, with `NO_COLOR` set, or when `TERM=dumb`.
+
+The optional JSON log format applies to this application's logging; JobSpy and other dependencies can emit their own differently formatted output. A dry run can make network requests, but never writes, replaces, or cleans up either workbook.
+
+### Project structure
+
+```text
+bdjobs_scraper/
+  config.py       Immutable configuration defaults
+  models.py       Tracker schema, status enum, and colors
+  core.py         Job filters and identity rules
+  scraper.py      JobSpy searches and BDJobs details requests
+  tracker.py      Tracker merge, cleanup, and suppression history
+  excel.py        Workbook generation and formatting
+  cli.py          CLI, location menu, and run orchestration
+  ui.py           v11-style terminal colors, banner, and summary
+  __main__.py     python -m bdjobs_scraper entry point
+tests/            Offline regression tests
+bdjobs_scraper_v12_0_0.py  v12 launcher (requires bdjobs_scraper/)
+bdjobs_scraper_v11_0_0.py  Original uploaded v11 standalone reference
+bdjobs_scraper_v10.py      Original standalone reference
+```
+
+New scraped rows with invalid or missing HTTP(S) job URLs are skipped with a warning. Unparseable non-empty deadline fields are logged and treated as unknown according to the existing deadline setting.
+
+Transient details-API connection failures and HTTP 429/500/502/503/504 responses are retried up to twice after the first request with backoff; requests remain sequential. API failures are logged, and missing details still use the existing salary/deadline rules. When every search raises an error, the run stops without writing workbooks; a partially failed search produces a warning. An empty result returned by JobSpy itself cannot always be distinguished from an upstream failure. JobSpy's BDJobs implementation paginates internally until `results_wanted` or the final page, so this project does not add a separate pagination loop.
 
 The script uses JobSpy and a BDJobs details endpoint. Site changes, rate limits, missing fields, or network failures can affect results. Review listings and confirm their details before applying; use the service responsibly and follow its applicable terms.
 
-## Tests
+## Tests and development
 
-Run the included offline tests (after installing requirements):
+Install development tools, then run tests and checks:
 
 ```bash
-python -m unittest discover -s tests -v
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python -m ruff check bdjobs_scraper bdjobs_scraper_v12_0_0.py tests
+python -m black --check bdjobs_scraper bdjobs_scraper_v12_0_0.py tests
 ```
 
-Tests use mocked scraping and do not contact BDJobs. They verify the listing filters, one-month suppression, workbook layout, and tracker behavior; they do not visually evaluate Excel's formula rendering.
+Tests use mocked scraping and do not contact BDJobs. They cover the business rules, old tracker compatibility, a one-month suppression across multiple runs, dry-run safety, retries, workbook layout, and CLI behavior. Excel conditional-formatting rules and formulas are inspected programmatically; visual calculation in Excel is not tested. Regression tests compare the modular code with your exact uploaded v11.0.0 and include the v10 reference tests.
 
 ## Privacy and licensing
 
